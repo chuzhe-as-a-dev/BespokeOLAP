@@ -91,32 +91,22 @@ class AbstractConversation:
 
     # ---------- interaction ----------
 
+    # [WT-15] process_prompt() is the bridge between conversation logic and the LLM.
+    # It resolves the user's choice (in --auto_u mode, always "use"), then calls
+    # self.callback (which is handle_prompt from main.py [WT-09]).
+    # The callback triggers Runner.run() → the LLM agent loop with tools.
     async def process_prompt(
         self,
         prompt: str,
-        prompt_descriptor: Optional[
-            str
-        ] = None,  # short description of the prompt, used for logging and callbacks
+        prompt_descriptor: Optional[str] = None,
         max_turns: Optional[int] = None,
         additional_out_str: Optional[str] = None,
     ) -> Tuple[str, str, Optional[str]]:
-        """
-        Handle one interaction round for `prompt`.
 
-        Resolves the user choice by consulting `self.get_choice` first (set by
-        auto_u / replay_cache modes), then falling back to interactive input.
-        Executes the chosen action, appends to `used`, and persists via `_save`.
-
-        Returns
-        -------
-        ("advance", last_output)  – caller should move to the next prompt
-        ("stay",    last_output)  – caller should re-show the same prompt
-                                    (insert-before and compaction cases)
-        """
-
-        # Show the prompt before asking for the choice, so user can see what they're acting on while deciding.
         self._show_prompt(prompt, additional_out_str)
 
+        # In --auto_u mode, self.get_choice always returns "u" (use the prompt as-is).
+        # In interactive mode, the user can choose: [u]se, [r]eplace, [i]nsert, [c]ompact.
         choice = self.get_choice() if self.get_choice else None
         if choice is None:
             choice = await self._ask_choice(prompt)
@@ -125,6 +115,8 @@ class AbstractConversation:
             "self.used should have been initialized in run() by children class by now"
         )
 
+        # [WT-15 continued] For choice "u": append prompt to history, then call
+        # the callback (handle_prompt) which runs the LLM agent loop.
         last_output = None
         if choice == "u":
             self.used.append(prompt)

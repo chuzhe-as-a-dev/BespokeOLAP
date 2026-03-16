@@ -1,3 +1,7 @@
+# [WT-24] Prompt template engine. Each optimization stage's prompt is assembled here
+# by loading a .txt template from conversations/prompts/ and filling in $variables
+# (query_id, runtime targets, constraints, etc.) via Python's string.Template.
+# This separation lets you iterate on prompts without touching Python code.
 from pathlib import Path
 from string import Template
 

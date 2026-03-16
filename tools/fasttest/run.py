@@ -93,18 +93,19 @@ class RunTool:
 
         return run_result.msg, run_result.metrics
 
+    # [WT-17] run_worker() is the full compile → execute → validate pipeline.
+    # Called both by the LLM agent (via the "run" tool) and by the optimization
+    # loop directly (external_call=True) to measure performance.
     def run_worker(
         self,
         scale_factor: float,
         optimize: bool,
         query_id: Optional[List[str]] = None,
-        trace_mode: bool = False,  # set trace flag
+        trace_mode: bool = False,  # set trace flag (-DTRACE)
         force_compile: bool = False,
         external_call: bool = False,
         stdin_args_data: Optional[List[str]] = None,
-        current_git_snapshot: Optional[
-            str
-        ] = None,  # for external instrumentation: e.g. from benchmarking script (will not use git snapshotter)
+        current_git_snapshot: Optional[str] = None,
     ) -> RunWorkerResult:
         if scale_factor >= 1:
             # it has to be an int
@@ -143,6 +144,9 @@ class RunTool:
                 "Launching with manual stdin args data. Query-Validator will not be invoked!"
             )
 
+        # [WT-17 continued] Step 1: Compile the C++ code. Sets optimization flags and
+        # optionally the TRACE flag for profiling. Compilation is cached: if the source
+        # hash + flags match a prior build, the cached .so files are reused.
         cxx_flags = []
         if optimize:
             cxx_flags.extend(["-O3", "-flto"])
@@ -172,6 +176,9 @@ class RunTool:
                 )
             return RunWorkerResult(msg=err, err=err)
 
+        # [WT-18] Get or create the C++ engine process. FastTestPool reuses running
+        # processes when possible (the host process supports hot-reload of .so files).
+        # The process communicates via pipe file descriptors (P2C_FD, C2P_FD).
         parquet_dir = f"{self.base_parquet_dir}/sf{scale_factor}/"
         cmd = f"./db {parquet_dir}"
         runner = FastTestPool.get(
@@ -186,7 +193,8 @@ class RunTool:
             f"Run with: {query_id=} {scale_factor=} {self.dataset_name=} {trace_mode=} {optimize=} {self.base_parquet_dir=}"
         )
 
-        # callback executing the query
+        # [WT-19] exec_callback sends query arguments to the C++ process via stdin
+        # and reads results from stdout/stderr. Each arg is "query_id param1 param2...".
         def exec_callback(args_list: List[str], timeout_s: int) -> Tuple[str, str, str]:
             # send queries to runner
             for arg in args_list:
@@ -201,8 +209,9 @@ class RunTool:
             logger.info(f"resp={resp.rstrip()}")
             return resp, out, err
 
-        # validate output correctness
-        # in case query-validator is not provided or manual-stdin args are provided, just execute without validation
+        # [WT-20] Validate output correctness against DuckDB reference results.
+        # The QueryValidator [WT-21..23] generates parameterized query instantiations,
+        # executes them, parses the CSV output, and compares against DuckDB.
         if self.query_validator and stdin_args_data is None:
             msg, success, metrics, exec_used_cache = (
                 self.query_validator.exec_and_validate(

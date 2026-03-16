@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 
 
 async def main(args: argparse.Namespace) -> None:
+    # [WT-05] All generated C++ code lives in ./output/. This directory is also a git
+    # repo managed by GitSnapshotter for versioning and rollback.
     workspace_path = Path("./output")
     workspace_path.mkdir(exist_ok=True)
 
@@ -87,8 +89,10 @@ async def main(args: argparse.Namespace) -> None:
         f'Please remove all uncommitted changes in "{workspace_path}". We expect a clean working directory to ensure reproducibility.'
     )
 
-    ##############################
-    # Prepare workspace / snapshot
+    # [WT-05 continued] Prepare workspace / snapshot.
+    # For Phase 3 (optimization): args.start_snapshot is set, so we restore the
+    # C++ code from Phase 2. For Phase 2: start_snapshot is None, so we create
+    # an empty snapshot and copy the C++ template files into ./output/.
     ##############################
 
     # prepare query gen
@@ -203,9 +207,8 @@ async def main(args: argparse.Namespace) -> None:
             git_snapshotter=snapshotter,
         )
 
-    ###############
-    # Prepare Tools
-    ###############
+    # [WT-06] Create the 4 tools the LLM agent can call during its reasoning loop.
+    # These are the agent's "hands" — the only way it can affect the outside world.
     editor = WorkspaceEditor(workspace_path, wandb_metrics_hook=wandb_metrics_hook)
     shell = ShellExecutor(
         workspace_path,
@@ -226,6 +229,11 @@ async def main(args: argparse.Namespace) -> None:
         only_from_cache=args.only_from_cache,
     )
 
+    # [WT-06 continued] The 4 tools:
+    #   ApplyPatchTool — edit C++ files via unified diffs
+    #   ShellTool      — run shell commands (sandboxed)
+    #   compile_tool   — compile C++ code (gcc -O3 -flto, cached)
+    #   run_tool       — compile + run queries + validate results vs DuckDB
     tools = [
         ApplyPatchTool(editor=editor),
         ShellTool(executor=shell),
@@ -238,11 +246,11 @@ async def main(args: argparse.Namespace) -> None:
         run_tool_wrapper,
     ]
 
-    #########################
-    # Prepare Model and Agent
-    #########################
-
-    # setup cached compaction session
+    # [WT-07] Set up the LLM model with disk-based response caching.
+    # CachedOpenAIResponsesModel wraps the OpenAI API client and caches every
+    # request→response pair to disk, keyed on (prompt hash, workspace snapshot hash,
+    # query list). This enables exact replay (--replay) and cache-accelerated reruns
+    # (--replay_cache) without hitting the API again.
     use_litellm, model_name, api_key, client = setup_model_config(args.model)
     underlying_session = AdvancedSQLiteSession(
         session_id=args.conv_name, create_tables=True
@@ -337,6 +345,11 @@ async def main(args: argparse.Namespace) -> None:
             "You can run a list of queries using the run tool. The run tool automatically compiles the code. You can specify the queries to run and the scale factors to use. If no queries are specified, all queries will be run.",
         ]
 
+    # [WT-08] Create the OpenAI Agent object — the LLM reasoning engine.
+    # The Agent has: a model (GPT/Claude), instructions (system prompt), and tools.
+    # When Runner.run() is called, the agent enters a loop: it generates text/tool-calls,
+    # the framework executes the tool calls, feeds results back, and the agent continues
+    # until it produces a final text response (no more tool calls) or hits max_turns.
     model_settings = ModelSettings(tool_choice="auto")
     if use_litellm:
         model_settings = ModelSettings(tool_choice="auto", include_usage=True)
@@ -352,6 +365,13 @@ async def main(args: argparse.Namespace) -> None:
     logger.info(f"Workspace root: {workspace_path}")
     logger.info(f"Using model: {model}")
 
+    # [WT-09] handle_prompt() is THE CORE CALLBACK. Every prompt from the conversation
+    # (scripted or optimization) ends up here. It does two things:
+    #   1. Intercept special markers (COMPACTION, VALIDATE_ON/OFF) without calling the LLM
+    #   2. For real prompts: call Runner.run() which lets the LLM agent iterate with
+    #      tools until it finishes (up to max_turns tool-call rounds).
+    # The LLM sees the prompt as user input, then freely calls ApplyPatch/Shell/Compile/Run
+    # in whatever order and quantity it wants, self-correcting based on tool output.
     async def handle_prompt(
         text: str,
         short_desc: Optional[str],
@@ -359,11 +379,12 @@ async def main(args: argparse.Namespace) -> None:
         max_turns: Optional[int] = None,
     ) -> Optional[str]:
 
-        # set default max_turns value
         if max_turns is None:
             max_turns = 75
 
-        # check for compaction marker in the prompt string - in this case run compaction and return
+        # [WT-16] Special markers are intercepted here — they never reach the LLM.
+        # COMPACTION_MARKER triggers conversation history compression.
+        # VALIDATE_ON/OFF toggles whether RunTool checks output correctness.
         if text == COMPACTION_MARKER:
             logger.info(f"Triggering compaction at prompt index {idx}")
             await session.run_compaction({"force": True, "compaction_mode": "input"})
@@ -410,7 +431,10 @@ async def main(args: argparse.Namespace) -> None:
         else:
             agent.name = f"{default_agent_name} ({short_desc})"
 
-        # Run with hooks for automatic metric tracking
+        # [WT-09 continued] This is where the LLM agent actually runs. Runner.run()
+        # enters a loop: LLM generates response → if it contains tool calls, execute
+        # them and feed results back → repeat until LLM produces final text or max_turns.
+        # A single call here may result in dozens of compile/run/edit cycles.
         result = await Runner.run(
             agent,
             input=text,
@@ -441,6 +465,10 @@ async def main(args: argparse.Namespace) -> None:
             "tools": str([type(t).__name__ for t in tools]),
         },
     ):
+        # [WT-10] Create the conversation object and run it. The conversation drives
+        # the prompt sequence; handle_prompt (above) is passed as a callback.
+        # For Phase 3: conv_mode="optimization" → OptimizationConversation
+        # For Phase 2: conv_mode="scripted" → ScriptedConversation
         conv_args = dict(
             conversation_json_path=conversations_dir / f"{args.conv_name}.json",
             callback=handle_prompt,
@@ -494,6 +522,8 @@ async def main(args: argparse.Namespace) -> None:
         )
 
 
+# [WT-04] run_conv_wrapper() is the true entry point called by all three phase scripts.
+# It sets up logging, wandb/weave tracing, then calls asyncio.run(main(args)).
 def run_conv_wrapper(args: argparse.Namespace) -> None:
     if args.continue_run:
         ask_yes_no(

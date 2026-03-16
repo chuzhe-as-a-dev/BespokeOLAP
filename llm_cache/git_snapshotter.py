@@ -50,6 +50,9 @@ class GitSnapshotter:
             self.cache_repo = self._configure_root_remote(cache_repo, "cache_repo")
             self.fetch_snapshots()
 
+    # [WT-25] snapshot() creates a git commit of the entire ./output/ workspace.
+    # git add -A → git commit → store ref at refs/snapshots/<name>.
+    # Returns (parent_hash, new_hash). The hash is used as a cache key everywhere.
     def snapshot(self, name: str) -> Tuple[str | None, str | None]:
         """
         Creates a snapshot commit.
@@ -83,6 +86,9 @@ class GitSnapshotter:
 
         return parent, new
 
+    # [WT-26] restore() rolls back the workspace to a prior snapshot.
+    # git switch --detach <hash> → git reset --hard <hash>.
+    # Used by _run_stage() [WT-13] to revert failed optimization attempts.
     def restore(self, commit_hash: str) -> None:
         """
         Restores the working directory to the given commit.

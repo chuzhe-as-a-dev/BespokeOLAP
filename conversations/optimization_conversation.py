@@ -105,6 +105,9 @@ class OptimizationConversation(AbstractConversation):
 
         self.query_rt_log: Dict[str, float] = dict()
 
+    # [WT-11] _build_stages() defines the 4 optimization stages for each query.
+    # Each stage has: a name, a prompt generator (takes current runtime → prompt string),
+    # and a max_turns limit. The stages are run in order; each builds on the prior's gains.
     def _build_stages(
         self,
         query_id: str,
@@ -118,11 +121,11 @@ class OptimizationConversation(AbstractConversation):
         expert_knowledge = load_expert_knowledge()
 
         return [
+            # Stage 1: Structural alignment. Feed the LLM the DuckDB query plan so it
+            # can see join order, cardinalities, and operator choices.
             StageConfig(
                 name="sample_plan",
                 get_descriptor=lambda: f"Optim w. Sample Plan ({query_id})",
-                # Stage 1: use the DuckDB sample plan for cardinality / optimizer hints.
-                # The current runtime is not yet known, so `_rt` is ignored.
                 get_prompt=lambda _rt: optim_prompt_with_sample_plan(
                     query_id=query_id,
                     constraints_str=mandatory_constraints,
@@ -130,10 +133,11 @@ class OptimizationConversation(AbstractConversation):
                     sf=sf,
                 ),
             ),
+            # Stage 2: Bottleneck identification. The LLM reads per-operator profiling
+            # data from tracing_output.log and targets a 10x improvement.
             StageConfig(
                 name="trace",
                 get_descriptor=lambda: f"Optim w. Trace Stats ({query_id})",
-                # Stage 2: use tracing statistics; target 10x improvement.
                 get_prompt=lambda rt: optim_prompt_w_trace(
                     query_id=query_id,
                     constraints_str=mandatory_constraints,
@@ -145,10 +149,11 @@ class OptimizationConversation(AbstractConversation):
                 ),
                 max_turns=125,
             ),
+            # Stage 3: Domain expertise. Feed the LLM 19 hand-written optimization
+            # principles (from expert_knowledge.txt) and target 2x improvement.
             StageConfig(
                 name="expert_knowledge",
                 get_descriptor=lambda: f"Optim w. Expert Knowledge ({query_id})",
-                # Stage 3: apply domain-expert best practices; target 2x improvement.
                 get_prompt=lambda rt: optim_prompt_with_expert_knowledge(
                     query_id=query_id,
                     constraints_str=mandatory_constraints,
@@ -160,10 +165,11 @@ class OptimizationConversation(AbstractConversation):
                 ),
                 max_turns=150,
             ),
+            # Stage 4: Final polish. "Optimize as Prof. Thomas Neumann would" — squeeze
+            # out the last 2x with every low-level technique available.
             StageConfig(
                 name="human_reference",
                 get_descriptor=lambda: f"Optim w. Human Reference ({query_id})",
-                # Stage 4: final polish in the style of Thomas Neumann / Matthias Jasny.
                 get_prompt=lambda rt: optim_prompt_with_human_reference(
                     query_id=query_id,
                     constraints_str=mandatory_constraints,
@@ -176,6 +182,8 @@ class OptimizationConversation(AbstractConversation):
             ),
         ]
 
+    # [WT-13] _run_stage() executes one optimization stage for one query.
+    # Pattern: snapshot state → prompt LLM → measure → keep or revert.
     async def _run_stage(
         self,
         query_id: str,
@@ -185,11 +193,15 @@ class OptimizationConversation(AbstractConversation):
     ) -> StageResult:
         """Execute one optimization stage and return its measured outcome."""
 
-        # extract current git snapshot
+        # Record the workspace state BEFORE the LLM makes changes.
+        # If the stage doesn't improve performance, we'll restore to this point.
         current_snapshot = self.git_snapshotter.current_hash
         assert current_snapshot is not None, "Current git snapshot is None."
 
-        # run the LLM optimization loop
+        # [WT-13 continued] Send the stage prompt to the LLM. _exec() calls
+        # process_prompt() [WT-15] → handle_prompt [WT-09] → Runner.run().
+        # The LLM then freely iterates: edit code → compile → run → read traces → repeat.
+        # This single call may take many minutes and dozens of tool-call rounds.
         await self._exec(
             pretext_optim
             + "\n"
@@ -251,8 +263,10 @@ class OptimizationConversation(AbstractConversation):
                 f"speedup vs DuckDB: {speedup:.2f}x"
             )
 
+        # [WT-13 continued] The keep-or-revert decision. If the stage improved runtime,
+        # we keep the code changes and move to the next stage. If not, we roll back
+        # to the pre-stage snapshot via git reset --hard, discarding all LLM changes.
         if result.improved:
-            # if we improved, keep the change and continue with the next stage
             pass
         else:
             if self.revert_on_regression:
@@ -306,13 +320,16 @@ class OptimizationConversation(AbstractConversation):
 
         return result
 
+    # [WT-12] The main optimization loop. This is the heart of Phase 3.
     async def run(self) -> Optional[List[str]]:
-        # reset used prompts to empty and start from the beginning of the conversation
         self.used = []
 
         queries_path = "queries.txt"
 
-        # general system prompt
+        # Assemble the system-level prompts that frame the task for the LLM.
+        # pretext: "You are an expert database engineer..."
+        # pretext_optim: "Your task is to optimize..."
+        # mandatory_constraints: hard rules (single-threaded, no cheating, etc.)
         pretext = optim_prompt_pretext(
             queries_path=queries_path, num_queries=len(self.query_ids)
         )
@@ -330,12 +347,13 @@ class OptimizationConversation(AbstractConversation):
         # task model with pinning (and explain how to do pinning - refer to helper library from us)
         pinning_prompt = optim_prompt_pinning(core_id=3)
 
-        # ensure initial implementation is correct
+        # [WT-12 continued] Step 1: Verify the Phase 2 code actually produces correct results.
         assert await self._check_correctness(self.query_ids, trace_mode=False), (
             "Initial implementation does not produce correct results according to the validation tool. Please fix the implementation until it is correct before starting with optimization."
         )
 
-        # perform pinning
+        # [WT-12 continued] Step 2: Prompt the LLM to pin query execution to a single
+        # CPU core for deterministic performance measurement.
         await self._exec(pretext + "\n" + pinning_prompt, "Pinning")
 
         # turn on validation and output stdout
@@ -353,10 +371,11 @@ class OptimizationConversation(AbstractConversation):
             )
             initial_metrics[sf] = metrics
 
-        # add timings collection and statistics gathering to the codebase
+        # [WT-12 continued] Step 3: Prompt the LLM to add profiling instrumentation.
+        # This adds RAII-style scoped timers behind #ifdef TRACE, with machine-parsable
+        # output (PROFILE <name> <ns>, COUNT <name> <value>). Done in batches of 3
+        # queries to avoid context overflow.
         add_timings_prompt = optim_prompt_add_timings()
-
-        # add timing instrumentation in 3-query batches
         for i in range(0, len(self.query_ids), 3):
             qids = self.query_ids[i : min(i + 3, len(self.query_ids))]
             qids_str = ", ".join(qids)
@@ -388,8 +407,9 @@ class OptimizationConversation(AbstractConversation):
             "Trace->File",
         )
 
-        # optimization loop: work through each stage across all queries
-        # (outer loop = stages, inner loop = queries)
+        # [WT-12 continued] Step 4: The main optimization loop.
+        # Outer loop = stages (sample_plan → trace → expert → human_ref)
+        # Inner loop = queries (one at a time, each on its own conversation branch)
         per_query_stages: Dict[
             str, List[StageConfig]
         ] = {}  # query_id -> ordered list of StageConfigs
@@ -401,15 +421,15 @@ class OptimizationConversation(AbstractConversation):
         logger.debug(
             f"Collect statistics of initial implementation for all queries ({len(self.query_ids)})."
         )
+        # [WT-12 continued] Create a separate conversation branch per query. This gives
+        # each query its own conversation context, preventing optimization notes for
+        # query 1 from polluting the context when optimizing query 5.
         for query_id in self.query_ids:
             per_query_stages[query_id] = self._build_stages(
                 query_id, mandatory_constraints
             )
 
-            # Switch back to main branch
             await self.session.switch_to_branch("main")
-
-            # create conversation branches for each query
             try:
                 per_query_branch[query_id] = await self.session.create_branch_from_turn(
                     last_turn_nr, branch_name=f"query_{query_id}_{last_turn_nr}"
@@ -428,9 +448,9 @@ class OptimizationConversation(AbstractConversation):
         # clear query rt log
         self.query_rt_log: Dict[str, float] = dict()
 
+        # [WT-12 continued] The actual stage×query optimization loop.
         for stage_id in range(num_stages):
             for query_id in self.query_ids:
-                # switch to the conversation branch for this query
                 await self.session.switch_to_branch(per_query_branch[query_id])
 
                 stage = per_query_stages[query_id][stage_id]
@@ -466,7 +486,7 @@ class OptimizationConversation(AbstractConversation):
                     # lookup runtime from a past run
                     impl_rt_s = self.query_rt_log[query_id]
 
-                # run the stage - includes automatic reverts if regressions are detected and the revert_on_regression flag is set to True
+                # [WT-12 continued] Run one stage for one query. See [WT-13] above.
                 await self._run_stage(
                     query_id=query_id,
                     stage=stage,
@@ -479,7 +499,9 @@ class OptimizationConversation(AbstractConversation):
 
                 await self._exec(COMPACTION_MARKER, "compaction")
 
-            # perform full benchmarking across all queries at the end of the stage
+            # [WT-12 continued] After all queries complete a stage, run a full benchmark
+            # across ALL queries to detect cross-query regressions (optimizing query 3
+            # might have broken query 7 if they share storage layout code).
             stage_end_msg, stage_end_metrics = self.run_tool.run(
                 scale_factor=self.benchmark_sf,
                 optimize=True,
@@ -513,13 +535,14 @@ class OptimizationConversation(AbstractConversation):
 
         return used
 
+    # [WT-14] Thin wrapper: sends a prompt through process_prompt() [WT-15] which
+    # eventually calls handle_prompt [WT-09] → Runner.run() → the LLM agent loop.
     async def _exec(
         self,
         prompt: str,
         prompt_descriptor: Optional[str],
         max_turns: Optional[int] = None,
     ) -> str | None:
-        # execute the prompt and get the outcome
         user_choice, executed_prompt, last_outcome = await self.process_prompt(
             prompt, prompt_descriptor, max_turns
         )

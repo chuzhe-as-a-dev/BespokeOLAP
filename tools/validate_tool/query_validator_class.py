@@ -79,6 +79,10 @@ class QueryValidator:
 
         self.validate_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    # [WT-21] exec_and_validate() is the validation entry point. It:
+    #   1. Checks the validation cache (keyed on snapshot hash + query + scale factor)
+    #   2. If cache miss: generates query instantiations, executes via callback, validates
+    #   3. Returns (message, success_bool, metrics_dict, was_cached)
     def exec_and_validate(
         self,
         exec_callback_fn: Callable,
@@ -111,6 +115,8 @@ class QueryValidator:
             )
             logger.debug(f"Run with timeout: {timeout} seconds")
 
+            # [WT-21 continued] First check if we already validated this exact code
+            # (same git snapshot + same query + same scale factor). If so, skip execution.
             result, cache_path = self._check_answer_from_cache(
                 query_id=query_id,
                 scale_factor=scale_factor,
@@ -158,7 +164,10 @@ class QueryValidator:
                         )
                         break
                 if all_found:
-                    # get query instantiations and convert to arg list
+                    # [WT-22] Generate parameterized query instantiations. For each query,
+                    # QueryCache has pre-generated N random parameter sets and executed them
+                    # with DuckDB to get reference results. We now run the same instantiations
+                    # through the generated C++ engine and compare outputs.
                     args_list, instantiations, num_queries = (
                         self._get_instantiations_and_convert_to_arg_list(
                             scale_factor=scale_factor,
@@ -167,11 +176,13 @@ class QueryValidator:
                         )
                     )
 
-                    # execute queries via callback
+                    # [WT-23] Execute all query instantiations via the callback (which
+                    # sends them to the C++ process) and validate the CSV output against
+                    # DuckDB's reference results. Metrics include per-query runtime and
+                    # DuckDB runtime for speedup calculation.
                     _resp, out, err = exec_callback_fn(args_list, timeout_s=timeout)
 
                     if not skip_validate:
-                        # validate output
                         msg, success, metrics = self._validate_query(
                             instantiations=instantiations,
                             scale_factor=scale_factor,

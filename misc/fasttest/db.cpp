@@ -1,3 +1,12 @@
+// [WT-27] db.cpp is the C++ host process. It stays alive across iterations.
+// The 3-stage pipeline (loader → builder → query) loads shared libraries (.so files).
+// When the agent recompiles a library, the pipeline detects the change and reloads it
+// without restarting — this is the "hot-reload" that makes the edit-compile-test cycle fast.
+//
+// [WT-28] Communication with Python: the process receives commands via pipe file
+// descriptors (P2C_FD for input, C2P_FD for output). The Python FasttestProc class
+// sends query arguments through stdin and reads timing/results from stdout/stderr.
+
 #include "builder_api.hpp"
 #include "loader_api.hpp"
 #include "query_api.hpp"
@@ -12,12 +21,16 @@
 
 struct State {
     std::string parquet_path;
-    ParquetTables* parquet_tables;
-    Database* database;
+    ParquetTables* parquet_tables;  // Raw data from Parquet files
+    Database* database;             // Custom in-memory layout built by builder
 };
 
 static State state;
 
+// [WT-27 continued] The 3 pipeline stages:
+//   1. loader (RunPolicy::OnChange) — reads Parquet → ParquetTables. Reloads only if .so changed.
+//   2. builder (RunPolicy::OnChange) — transforms ParquetTables → Database. Reloads only if .so changed.
+//   3. query (RunPolicy::Always) — executes queries. Always runs (this is what we're benchmarking).
 static auto build_pipeline() {
     return make_pipeline(
         stage<RunPolicy::OnChange>("./build/libloader.so", [](Plugin& plugin) {

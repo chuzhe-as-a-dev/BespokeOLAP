@@ -11,12 +11,13 @@ from utils.wandb_api_helper import wandb_retrieve_metrics_for_run
 
 
 def main(args):
-    # extract parameters
+    # [WT-01] Entry point for the optimization loop. The conversation name encodes
+    # which queries to optimize: e.g. "runoptim1-22v1" means TPC-H queries 1-22, version 1.
+    # parse_query_ids() below extracts [1,2,...,22] from this string.
     bespoke_storage = args.bespoke_storage
     short_name = args.conv
     benchmark = args.benchmark
 
-    # extract queries from short name
     prefix = "runoptim"
     assert short_name.startswith(prefix)
 
@@ -49,12 +50,17 @@ def main(args):
     else:
         raise ValueError(f"Unknown benchmark {benchmark}")
 
-    # lookup git snapshot from wandb
+    # [WT-02] Look up the git snapshot hash of a previous base-implementation run from
+    # Weights & Biases. This commit hash points to the ./output/ workspace state
+    # (the C++ code) that Phase 2 produced. The optimization loop will start from here.
     statistics, _ = wandb_retrieve_metrics_for_run(
         benchmark, wandb_id, fetch_latest_runtimes=False
     )
     commit_hash = statistics["last_commit_hash"]
 
+    # [WT-03] Build a config namespace with all settings, then call run_conv_wrapper()
+    # which enters main.py. Key fields: conv_mode="optimization" (triggers
+    # OptimizationConversation), start_snapshot=commit_hash (restores Phase 2 output).
     config = build_run_config(
         benchmark=benchmark,
         conv_name=short_name,
